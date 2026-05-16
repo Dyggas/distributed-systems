@@ -1,0 +1,20 @@
+version: "3.8"
+
+services:
+  facade-service:
+    build: ./facade-service
+    ports:
+      - "8000:8000"
+    depends_on:
+      - logging-service
+      - counter-service
+
+  logging-service:
+    build: ./logging-service
+    ports:
+      - "8001:8001"
+
+  counter-service:
+    build: ./counter-service
+    ports:
+      - "8002:8002
