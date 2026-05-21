@@ -1,0 +1,51 @@
+services:
+  hz1:
+    image: hazelcast/hazelcast:5.4.0
+    container_name: hz1
+    environment:
+      - JAVA_OPTS=-Dhazelcast.config=/opt/hazelcast/config_ext/hazelcast.xml
+    volumes:
+      - ./hazelcast.xml:/opt/hazelcast/config_ext/hazelcast.xml
+    ports:
+      - "5701:5701"
+    networks:
+      - hz-net
+
+  hz2:
+    image: hazelcast/hazelcast:5.4.0
+    container_name: hz2
+    environment:
+      - JAVA_OPTS=-Dhazelcast.config=/opt/hazelcast/config_ext/hazelcast.xml
+    volumes:
+      - ./hazelcast.xml:/opt/hazelcast/config_ext/hazelcast.xml
+    ports:
+      - "5702:5701"
+    networks:
+      - hz-net
+
+  hz3:
+    image: hazelcast/hazelcast:5.4.0
+    container_name: hz3
+    environment:
+      - JAVA_OPTS=-Dhazelcast.config=/opt/hazelcast/config_ext/hazelcast.xml
+    volumes:
+      - ./hazelcast.xml:/opt/hazelcast/config_ext/hazelcast.xml
+    ports:
+      - "5703:5701"
+    networks:
+      - hz-net
+
+  management-center:
+    image: hazelcast/management-center:5.4.0
+    container_name: hz-mc
+    ports:
+      - "8080:8080"
+    environment:
+      - MC_DEFAULT_CLUSTER=lab-cluster
+      - MC_DEFAULT_CLUSTER_MEMBERS=hz1:5701,hz2:5701,hz3:5701
+    networks:
+      - hz-net
+
+networks:
+  hz-net:
+    driver: bridge
