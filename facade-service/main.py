@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import os
 import random
 import time
@@ -9,13 +10,9 @@ import hazelcast
 import httpx
 from fastapi import FastAPI
 
-CONFIG_SERVER_URL = os.environ.get("CONFIG_SERVER_URL", "http://config-server:8005")
-HZ_CLUSTER = os.environ.get("HZ_CLUSTER", "hazelcast-1:5701")
-
-# Cache for service URLs from config-server
-service_cache: dict[str, list[str]] = {}
-cache_timestamp: float = 0
-CACHE_TTL = 5.0  # seconds
+CONSUL_HOST = os.environ.get("CONSUL_HOST", "consul")
+CONSUL_PORT = 8500
+CONSUL_URL = f"http://{CONSUL_HOST}:{CONSUL_PORT}"
 
 logging_time = 0.0
 counter_time = 0.0
@@ -25,20 +22,40 @@ hz_client = None
 msg_queue = None
 
 
+def consul_kv_get(key: str) -> str | None:
+    """Read a value from Consul KV store."""
+    try:
+        resp = httpx.get(f"{CONSUL_URL}/v1/kv/{key}")
+        if resp.status_code == 200:
+            data = resp.json()
+            if data:
+                return base64.b64decode(data[0]["Value"]).decode("utf-8")
+    except Exception:
+        pass
+    return None
+
+
 @asynccontextmanager
 async def lifespan(app):
     global http_client, hz_client, msg_queue
     http_client = httpx.AsyncClient(timeout=10.0)
 
+    # Read config from Consul KV
+    hz_cluster = consul_kv_get("config/hazelcast/cluster-members") or "hazelcast-1:5701"
+    hz_cluster_name = consul_kv_get("config/hazelcast/cluster-name") or "dev"
+    queue_name = consul_kv_get("config/queue/name") or "counter-queue"
+
+    print(f"[facade] Consul KV: hz={hz_cluster}, queue={queue_name}")
+
     # Connect to Hazelcast for queue
     hz_client = hazelcast.HazelcastClient(
-        cluster_members=HZ_CLUSTER.split(","),
-        cluster_name="dev",
+        cluster_members=hz_cluster.split(","),
+        cluster_name=hz_cluster_name,
     )
-    msg_queue = hz_client.get_queue("counter-queue").blocking()
+    msg_queue = hz_client.get_queue(queue_name).blocking()
 
-    print(f"[facade] Connected to config-server: {CONFIG_SERVER_URL}")
-    print(f"[facade] Connected to Hazelcast queue: counter-queue")
+    print(f"[facade] Connected to Consul: {CONSUL_URL}")
+    print(f"[facade] Connected to Hazelcast queue: {queue_name}")
     yield
 
     await http_client.aclose()
@@ -48,24 +65,23 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan)
 
 
-async def get_service_urls(service_name: str) -> list[str]:
-    """Get service URLs from config-server with TTL-based caching."""
-    global service_cache, cache_timestamp
-
-    now = time.monotonic()
-    cached = service_cache.get(service_name, [])
-    should_refresh = (now - cache_timestamp > CACHE_TTL) or len(cached) == 0
-    if should_refresh:
-        try:
-            resp = await http_client.get(f"{CONFIG_SERVER_URL}/services/{service_name}")
-            if resp.status_code == 200:
-                data = resp.json()
-                service_cache[service_name] = data.get("urls", [])
-                cache_timestamp = now
-        except Exception as e:
-            print(f"[facade] Failed to query config-server: {e}")
-
-    return service_cache.get(service_name, [])
+async def get_healthy_services(service_name: str) -> list[str]:
+    """Get healthy service instances from Consul."""
+    try:
+        resp = await http_client.get(
+            f"{CONSUL_URL}/v1/health/service/{service_name}",
+            params={"passing": "true"},
+        )
+        if resp.status_code == 200:
+            services = resp.json()
+            return [
+                f"http://{s['Service']['Address']}:{s['Service']['Port']}"
+                for s in services
+                if s["Service"]
+            ]
+    except Exception as e:
+        print(f"[facade] Failed to query Consul for {service_name}: {e}")
+    return []
 
 
 async def timed(coro):
@@ -76,10 +92,10 @@ async def timed(coro):
 
 
 async def call_logging(method: str, path: str, **kwargs):
-    """Call a logging-service instance discovered via config-server with failover."""
-    urls = await get_service_urls("logging-service")
+    """Call a logging-service instance discovered via Consul with failover."""
+    urls = await get_healthy_services("logging-service")
     if not urls:
-        raise Exception("No logging-service instances registered")
+        raise Exception("No healthy logging-service instances in Consul")
 
     urls = urls[:]
     random.shuffle(urls)
@@ -99,10 +115,10 @@ async def call_logging(method: str, path: str, **kwargs):
 
 
 async def get_counter_url() -> str:
-    """Get a counter-service URL from config-server."""
-    urls = await get_service_urls("counter-service")
+    """Get a healthy counter-service URL from Consul."""
+    urls = await get_healthy_services("counter-service")
     if not urls:
-        raise Exception("No counter-service instances registered")
+        raise Exception("No healthy counter-service instances in Consul")
     return random.choice(urls)
 
 

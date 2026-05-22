@@ -32,72 +32,90 @@ services:
     volumes:
       - mongo-data:/data/db
 
-  # ─── Config Server ──────────────────────────────────────────────
-  config-server:
-    build: ./config-server
-    hostname: config-server
-    environment:
-      - SERVICE_PORT=8005
+  # ─── Consul (Service Discovery + Config KV) ────────────────────
+  consul:
+    image: hashicorp/consul:1.15
+    hostname: consul
     ports:
-      - "8005:8005"
+      - "8500:8500" # HTTP API + UI
+      - "8600:8600/udp" # DNS
+    command: agent -dev -client=0.0.0.0 -log-level=info
+    volumes:
+      - ./scripts/consul-kv-init.json:/consul/init/consul-kv-init.json
+
+  # ─── Consul KV Init ─────────────────────────────────────────────
+  consul-kv-init:
+    image: curlimages/curl:latest
+    hostname: consul-kv-init
+    depends_on:
+      - consul
+    entrypoint: >
+      sh -c '
+        echo "Waiting for Consul to start..."
+        sleep 5
+        echo "Initializing KV store..."
+        curl -s -X PUT http://consul:8500/v1/kv/config/hazelcast/cluster-members -d "hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701"
+        curl -s -X PUT http://consul:8500/v1/kv/config/hazelcast/cluster-name -d "dev"
+        curl -s -X PUT http://consul:8500/v1/kv/config/queue/name -d "counter-queue"
+        curl -s -X PUT http://consul:8500/v1/kv/config/mongo/uri -d "mongodb://mongo:27017"
+        echo "KV initialized."
+      '
 
   # ─── Logging Services (3 instances) ─────────────────────────────
   logging-service-1:
     build: ./logging-service
     hostname: logging-service-1
     environment:
-      - HZ_CLUSTER=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
+      - CONSUL_HOST=consul
       - SERVICE_HOST=logging-service-1
       - SERVICE_PORT=8001
-      - CONFIG_SERVER_URL=http://config-server:8005
     ports:
       - "8001:8001"
     depends_on:
       - hazelcast-1
       - hazelcast-2
       - hazelcast-3
-      - config-server
+      - consul
+      - consul-kv-init
 
   logging-service-2:
     build: ./logging-service
     hostname: logging-service-2
     environment:
-      - HZ_CLUSTER=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
+      - CONSUL_HOST=consul
       - SERVICE_HOST=logging-service-2
       - SERVICE_PORT=8002
-      - CONFIG_SERVER_URL=http://config-server:8005
     ports:
       - "8002:8001"
     depends_on:
       - hazelcast-1
       - hazelcast-2
       - hazelcast-3
-      - config-server
+      - consul
+      - consul-kv-init
 
   logging-service-3:
     build: ./logging-service
     hostname: logging-service-3
     environment:
-      - HZ_CLUSTER=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
+      - CONSUL_HOST=consul
       - SERVICE_HOST=logging-service-3
       - SERVICE_PORT=8003
-      - CONFIG_SERVER_URL=http://config-server:8005
     ports:
       - "8003:8001"
     depends_on:
       - hazelcast-1
       - hazelcast-2
       - hazelcast-3
-      - config-server
+      - consul
+      - consul-kv-init
 
   # ─── Counter Service (MongoDB + Hazelcast Queue consumer) ───────
   counter-service:
     build: ./counter-service
     hostname: counter-service
     environment:
-      - MONGO_URI=mongodb://mongo:27017
-      - HZ_CLUSTER=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
-      - CONFIG_SERVER_URL=http://config-server:8005
+      - CONSUL_HOST=consul
       - SERVICE_HOST=counter-service
       - SERVICE_PORT=8004
     ports:
@@ -107,19 +125,20 @@ services:
       - hazelcast-1
       - hazelcast-2
       - hazelcast-3
-      - config-server
+      - consul
+      - consul-kv-init
 
   # ─── Facade Service ─────────────────────────────────────────────
   facade-service:
     build: ./facade-service
     hostname: facade-service
     environment:
-      - CONFIG_SERVER_URL=http://config-server:8005
-      - HZ_CLUSTER=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
+      - CONSUL_HOST=consul
     ports:
       - "8000:8000"
     depends_on:
-      - config-server
+      - consul
+      - consul-kv-init
       - hazelcast-1
       - hazelcast-2
       - hazelcast-3

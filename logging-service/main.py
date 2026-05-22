@@ -7,11 +7,13 @@ import httpx
 from fastapi import FastAPI
 from pydantic import BaseModel
 
-HZ_CLUSTER = os.environ.get("HZ_CLUSTER", "hazelcast-1:5701")
+CONSUL_HOST = os.environ.get("CONSUL_HOST", "consul")
+CONSUL_PORT = 8500
+CONSUL_URL = f"http://{CONSUL_HOST}:{CONSUL_PORT}"
+
 SERVICE_HOST = os.environ.get("SERVICE_HOST", "localhost")
 SERVICE_PORT = os.environ.get("SERVICE_PORT", "8001")
-CONFIG_SERVER_URL = os.environ.get("CONFIG_SERVER_URL", "http://config-server:8005")
-INTERNAL_PORT = "8001"
+INTERNAL_PORT = "8001"  # always the container-internal port
 
 
 class Transaction(BaseModel):
@@ -24,40 +26,87 @@ hz_client = None
 tx_map = None
 
 
+def consul_kv_get(key: str) -> str | None:
+    """Read a value from Consul KV store."""
+    import base64
+
+    try:
+        with httpx.Client() as client:
+            resp = client.get(f"{CONSUL_URL}/v1/kv/{key}")
+            if resp.status_code == 200:
+                data = resp.json()
+                if data:
+                    return base64.b64decode(data[0]["Value"]).decode("utf-8")
+    except Exception:
+        pass
+    return None
+
+
+def register_with_consul():
+    """Register this service in Consul with an HTTP health check."""
+    payload = {
+        "ID": f"{SERVICE_HOST}",
+        "Name": "logging-service",
+        "Address": SERVICE_HOST,
+        "Port": int(INTERNAL_PORT),
+        "Check": {
+            "HTTP": f"http://{SERVICE_HOST}:{INTERNAL_PORT}/health",
+            "Interval": "10s",
+            "Timeout": "5s",
+        },
+    }
+    for attempt in range(5):
+        try:
+            with httpx.Client() as client:
+                resp = client.put(
+                    f"{CONSUL_URL}/v1/agent/service/register", json=payload
+                )
+                print(
+                    f"[{SERVICE_HOST}:{SERVICE_PORT}] Registered with Consul: {resp.status_code}"
+                )
+            return
+        except Exception as e:
+            print(
+                f"[{SERVICE_HOST}:{SERVICE_PORT}] Consul registration attempt {attempt + 1} failed: {e}"
+            )
+            time.sleep(2)
+
+
 @asynccontextmanager
 async def lifespan(app):
     global hz_client, tx_map
+
+    # Read Hazelcast config from Consul KV
+    hz_cluster = consul_kv_get("config/hazelcast/cluster-members")
+    hz_cluster_name = consul_kv_get("config/hazelcast/cluster-name")
+    if not hz_cluster:
+        hz_cluster = "hazelcast-1:5701"
+    if not hz_cluster_name:
+        hz_cluster_name = "dev"
+
+    print(
+        f"[{SERVICE_HOST}:{SERVICE_PORT}] Consul KV: hazelcast cluster = {hz_cluster}, name = {hz_cluster_name}"
+    )
+
+    # Connect to Hazelcast
     hz_client = hazelcast.HazelcastClient(
-        cluster_members=HZ_CLUSTER.split(","),
-        cluster_name="dev",
+        cluster_members=hz_cluster.split(","),
+        cluster_name=hz_cluster_name,
     )
     tx_map = hz_client.get_map("transactions").blocking()
-    print(
-        f"[{SERVICE_HOST}:{SERVICE_PORT}] Connected to Hazelcast cluster: {HZ_CLUSTER}"
-    )
+    print(f"[{SERVICE_HOST}:{SERVICE_PORT}] Connected to Hazelcast cluster")
 
-    # Register with config-server
-    registration_url = f"{CONFIG_SERVER_URL}/register"
-    registration_payload = {
-        "service_name": "logging-service",
-        "url": f"http://{SERVICE_HOST}:{INTERNAL_PORT}",
-    }
-    for attempt in range(2):
-        try:
-            with httpx.Client() as client:
-                resp = client.post(registration_url, json=registration_payload)
-                print(
-                    f"[{SERVICE_HOST}:{SERVICE_PORT}] Registered with config-server: {resp.status_code}"
-                )
-            break
-        except Exception as e:
-            print(
-                f"[{SERVICE_HOST}:{SERVICE_PORT}] Config-server registration attempt {attempt + 1} failed: {e}"
-            )
-            if attempt == 0:
-                time.sleep(2)
+    # Register with Consul
+    register_with_consul()
 
     yield
+
+    # Deregister from Consul
+    try:
+        with httpx.Client() as client:
+            client.put(f"{CONSUL_URL}/v1/agent/service/deregister/{SERVICE_HOST}")
+    except Exception:
+        pass
     hz_client.shutdown()
 
 
