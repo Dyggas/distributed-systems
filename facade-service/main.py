@@ -1,4 +1,6 @@
 import asyncio
+import os
+import random
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -6,8 +8,11 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI
 
-LOGGING_URL = "http://logging-service:8001"
-COUNTER_URL = "http://counter-service:8002"
+LOGGING_URLS = os.environ.get(
+    "LOGGING_URLS",
+    "http://logging-service-1:8001,http://logging-service-2:8002,http://logging-service-3:8003",
+).split(",")
+COUNTER_URL = os.environ.get("COUNTER_URL", "http://counter-service:8004")
 
 logging_time = 0.0
 counter_time = 0.0
@@ -18,12 +23,33 @@ http_client: httpx.AsyncClient | None = None
 @asynccontextmanager
 async def lifespan(app):
     global http_client
-    http_client = httpx.AsyncClient()
+    http_client = httpx.AsyncClient(timeout=10.0)
+    print(f"[facade] Logging URLs: {LOGGING_URLS}")
+    print(f"[facade] Counter URL: {COUNTER_URL}")
     yield
     await http_client.aclose()
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+async def call_logging(method: str, path: str, **kwargs):
+    """Call a logging-service instance with failover across all instances."""
+    urls = LOGGING_URLS[:]
+    random.shuffle(urls)
+    last_error = None
+    for url in urls:
+        try:
+            if method == "POST":
+                resp = await http_client.post(f"{url}{path}", **kwargs)
+            else:
+                resp = await http_client.get(f"{url}{path}", **kwargs)
+            return resp
+        except (httpx.ConnectError, httpx.TimeoutException) as e:
+            last_error = e
+            print(f"[facade] Failed to reach {url}: {e}, trying next...")
+            continue
+    raise Exception(f"All logging-service instances unavailable: {last_error}")
 
 
 @app.post("/")
@@ -37,7 +63,7 @@ async def create_transaction(request: dict):
     payload = {"transaction_id": transaction_id, "user_id": user_id, "amount": amount}
 
     start_log = time.monotonic()
-    log_task = http_client.post(f"{LOGGING_URL}/", json=payload)
+    log_task = call_logging("POST", "/", json=payload)
     start_cnt = time.monotonic()
     cnt_task = http_client.post(f"{COUNTER_URL}/", json=payload)
 
@@ -56,7 +82,7 @@ async def get_user(user_id: str):
     global logging_time, counter_time
 
     start_log = time.monotonic()
-    log_task = http_client.get(f"{LOGGING_URL}/user/{user_id}")
+    log_task = call_logging("GET", f"/user/{user_id}")
     start_cnt = time.monotonic()
     cnt_task = http_client.get(f"{COUNTER_URL}/user/{user_id}")
 

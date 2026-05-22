@@ -1,9 +1,11 @@
+import os
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from pydantic import BaseModel
+from pymongo import MongoClient
 
-app = FastAPI()
-
-balances: dict[str, float] = {}
+MONGO_URI = os.environ.get("MONGO_URI", "mongodb://mongo:27017")
 
 
 class Transaction(BaseModel):
@@ -17,19 +19,55 @@ class BalanceResponse(BaseModel):
     balance: float
 
 
+mongo_client = None
+db = None
+balances_col = None
+
+
+@asynccontextmanager
+async def lifespan(app):
+    global mongo_client, db, balances_col
+    mongo_client = MongoClient(MONGO_URI)
+    db = mongo_client["banking"]
+    balances_col = db["balances"]
+    print(f"[counter-service] Connected to MongoDB at {MONGO_URI}")
+    yield
+    mongo_client.close()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
 @app.post("/", response_model=BalanceResponse)
 def post_transaction(tx: Transaction):
-    if tx.user_id not in balances:
-        balances[tx.user_id] = 0.0
-    balances[tx.user_id] += tx.amount
-    return BalanceResponse(user_id=tx.user_id, balance=balances[tx.user_id])
+    balances_col.update_one(
+        {"user_id": tx.user_id},
+        {"$inc": {"balance": tx.amount}},
+        upsert=True,
+    )
+    doc = balances_col.find_one({"user_id": tx.user_id})
+    balance = doc["balance"] if doc else 0.0
+    print(
+        f"[counter-service] Transaction: {tx.transaction_id} | user={tx.user_id} | amount={tx.amount} | balance={balance}"
+    )
+    return BalanceResponse(user_id=tx.user_id, balance=balance)
 
 
 @app.get("/user/{user_id}", response_model=BalanceResponse)
 def get_user(user_id: str):
-    return BalanceResponse(user_id=user_id, balance=balances.get(user_id, 0.0))
+    doc = balances_col.find_one({"user_id": user_id})
+    balance = doc["balance"] if doc else 0.0
+    return BalanceResponse(user_id=user_id, balance=balance)
 
 
 @app.get("/accounts")
 def get_accounts():
-    return balances
+    result = {}
+    for doc in balances_col.find():
+        result[doc["user_id"]] = doc["balance"]
+    return result
+
+
+@app.get("/health")
+def health():
+    return {"status": "healthy"}
