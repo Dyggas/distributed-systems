@@ -32,6 +32,15 @@ services:
     volumes:
       - mongo-data:/data/db
 
+  # ─── Config Server ──────────────────────────────────────────────
+  config-server:
+    build: ./config-server
+    hostname: config-server
+    environment:
+      - SERVICE_PORT=8005
+    ports:
+      - "8005:8005"
+
   # ─── Logging Services (3 instances) ─────────────────────────────
   logging-service-1:
     build: ./logging-service
@@ -40,12 +49,14 @@ services:
       - HZ_CLUSTER=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
       - SERVICE_HOST=logging-service-1
       - SERVICE_PORT=8001
+      - CONFIG_SERVER_URL=http://config-server:8005
     ports:
       - "8001:8001"
     depends_on:
       - hazelcast-1
       - hazelcast-2
       - hazelcast-3
+      - config-server
 
   logging-service-2:
     build: ./logging-service
@@ -54,12 +65,14 @@ services:
       - HZ_CLUSTER=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
       - SERVICE_HOST=logging-service-2
       - SERVICE_PORT=8002
+      - CONFIG_SERVER_URL=http://config-server:8005
     ports:
       - "8002:8001"
     depends_on:
       - hazelcast-1
       - hazelcast-2
       - hazelcast-3
+      - config-server
 
   logging-service-3:
     build: ./logging-service
@@ -68,34 +81,48 @@ services:
       - HZ_CLUSTER=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
       - SERVICE_HOST=logging-service-3
       - SERVICE_PORT=8003
+      - CONFIG_SERVER_URL=http://config-server:8005
     ports:
       - "8003:8001"
     depends_on:
       - hazelcast-1
       - hazelcast-2
       - hazelcast-3
+      - config-server
 
-  # ─── Counter Service (MongoDB-backed) ───────────────────────────
+  # ─── Counter Service (MongoDB + Hazelcast Queue consumer) ───────
   counter-service:
     build: ./counter-service
     hostname: counter-service
     environment:
       - MONGO_URI=mongodb://mongo:27017
+      - HZ_CLUSTER=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
+      - CONFIG_SERVER_URL=http://config-server:8005
+      - SERVICE_HOST=counter-service
+      - SERVICE_PORT=8004
     ports:
       - "8004:8004"
     depends_on:
       - mongo
+      - hazelcast-1
+      - hazelcast-2
+      - hazelcast-3
+      - config-server
 
   # ─── Facade Service ─────────────────────────────────────────────
   facade-service:
     build: ./facade-service
     hostname: facade-service
     environment:
-      - LOGGING_URLS=http://logging-service-1:8001,http://logging-service-2:8001,http://logging-service-3:8001
-      - COUNTER_URL=http://counter-service:8004
+      - CONFIG_SERVER_URL=http://config-server:8005
+      - HZ_CLUSTER=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
     ports:
       - "8000:8000"
     depends_on:
+      - config-server
+      - hazelcast-1
+      - hazelcast-2
+      - hazelcast-3
       - logging-service-1
       - logging-service-2
       - logging-service-3
