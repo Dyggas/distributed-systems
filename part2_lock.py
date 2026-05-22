@@ -25,10 +25,10 @@ def reset():
     )
     cp = client.cp_subsystem
     iteration = cp.get_atomic_long("iteration").blocking()
-    counter_map = client.get_map("counter-map").blocking()
+    counter = cp.get_atomic_long("counter").blocking()
 
     iteration.set(0)
-    counter_map.put("count", 0)
+    counter.set(0)
     print("Reset done (counter=0, iteration=0)")
     client.shutdown()
 
@@ -42,7 +42,7 @@ def run(worker_id):
     cp = client.cp_subsystem
     lock = cp.get_lock("counter-lock").blocking()
     iteration = cp.get_atomic_long("iteration").blocking()
-    counter_map = client.get_map("counter-map").blocking()
+    counter = cp.get_atomic_long("counter").blocking()
 
     print(f"[{worker_id}] Waiting for lock...")
     lock.lock()
@@ -55,14 +55,14 @@ def run(worker_id):
 
         while current < TARGET:
             current = iteration.add_and_get(1)
-            counter_map.put("count", current)
+            counter.set(current)
 
             if current % 10_000 == 0:
                 print(f"[{worker_id}] progress: {current}/{TARGET}")
 
             # time.sleep(0.001)  # comment out for faster run
 
-        print(f"[{worker_id}] Done! Final counter={counter_map.get('count')}")
+        print(f"[{worker_id}] Done! Final counter={counter.get()}")
 
     except KeyboardInterrupt:
         print(f"[{worker_id}] Interrupted at iteration {current}")
