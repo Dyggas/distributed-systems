@@ -17,6 +17,11 @@ CONSUL_URL = f"http://{CONSUL_HOST}:{CONSUL_PORT}"
 logging_time = 0.0
 counter_time = 0.0
 
+# TTL cache for Consul service discovery
+_service_cache: dict[str, list[str]] = {}
+_cache_timestamp: float = 0
+CACHE_TTL = 5.0  # seconds
+
 http_client: httpx.AsyncClient | None = None
 hz_client = None
 msg_queue = None
@@ -66,7 +71,14 @@ app = FastAPI(lifespan=lifespan)
 
 
 async def get_healthy_services(service_name: str) -> list[str]:
-    """Get healthy service instances from Consul."""
+    """Get healthy service instances from Consul with TTL-based caching."""
+    global _service_cache, _cache_timestamp
+
+    now = time.monotonic()
+    cached = _service_cache.get(service_name, [])
+    if cached and now - _cache_timestamp < CACHE_TTL:
+        return cached
+
     try:
         resp = await http_client.get(
             f"{CONSUL_URL}/v1/health/service/{service_name}",
@@ -74,14 +86,19 @@ async def get_healthy_services(service_name: str) -> list[str]:
         )
         if resp.status_code == 200:
             services = resp.json()
-            return [
+            urls = [
                 f"http://{s['Service']['Address']}:{s['Service']['Port']}"
                 for s in services
                 if s["Service"]
             ]
+            if urls:
+                _service_cache[service_name] = urls
+                _cache_timestamp = now
+            return urls
     except Exception as e:
         print(f"[facade] Failed to query Consul for {service_name}: {e}")
-    return []
+
+    return cached  # return stale cache on error
 
 
 async def timed(coro):
