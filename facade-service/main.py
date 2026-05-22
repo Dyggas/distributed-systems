@@ -33,6 +33,13 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan)
 
 
+async def timed(coro):
+    """Run a coroutine and return (result, elapsed_seconds)."""
+    start = time.monotonic()
+    result = await coro
+    return result, time.monotonic() - start
+
+
 async def call_logging(method: str, path: str, **kwargs):
     """Call a logging-service instance with failover across all instances."""
     urls = LOGGING_URLS[:]
@@ -62,17 +69,15 @@ async def create_transaction(request: dict):
 
     payload = {"transaction_id": transaction_id, "user_id": user_id, "amount": amount}
 
-    start_log = time.monotonic()
-    log_task = call_logging("POST", "/", json=payload)
-    start_cnt = time.monotonic()
-    cnt_task = http_client.post(f"{COUNTER_URL}/", json=payload)
+    (log_resp, log_elapsed), (cnt_resp, cnt_elapsed) = await asyncio.gather(
+        timed(call_logging("POST", "/", json=payload)),
+        timed(http_client.post(f"{COUNTER_URL}/", json=payload)),
+    )
 
-    results = await asyncio.gather(log_task, cnt_task)
+    logging_time += log_elapsed
+    counter_time += cnt_elapsed
 
-    logging_time += time.monotonic() - start_log
-    counter_time += time.monotonic() - start_cnt
-
-    balance = results[1].json().get("balance")
+    balance = cnt_resp.json().get("balance")
 
     return {"transaction_id": transaction_id, "balance": balance}
 
@@ -81,18 +86,16 @@ async def create_transaction(request: dict):
 async def get_user(user_id: str):
     global logging_time, counter_time
 
-    start_log = time.monotonic()
-    log_task = call_logging("GET", f"/user/{user_id}")
-    start_cnt = time.monotonic()
-    cnt_task = http_client.get(f"{COUNTER_URL}/user/{user_id}")
+    (log_resp, log_elapsed), (cnt_resp, cnt_elapsed) = await asyncio.gather(
+        timed(call_logging("GET", f"/user/{user_id}")),
+        timed(http_client.get(f"{COUNTER_URL}/user/{user_id}")),
+    )
 
-    results = await asyncio.gather(log_task, cnt_task)
+    logging_time += log_elapsed
+    counter_time += cnt_elapsed
 
-    logging_time += time.monotonic() - start_log
-    counter_time += time.monotonic() - start_cnt
-
-    transactions = results[0].json()
-    balance = results[1].json().get("balance")
+    transactions = log_resp.json()
+    balance = cnt_resp.json().get("balance")
 
     return {"balance": balance, "transactions": transactions}
 
@@ -101,9 +104,8 @@ async def get_user(user_id: str):
 async def get_accounts():
     global counter_time
 
-    start = time.monotonic()
-    resp = await http_client.get(f"{COUNTER_URL}/accounts")
-    counter_time += time.monotonic() - start
+    resp, elapsed = await timed(http_client.get(f"{COUNTER_URL}/accounts"))
+    counter_time += elapsed
 
     return resp.json()
 
