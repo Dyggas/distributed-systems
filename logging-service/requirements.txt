@@ -1,0 +1,5 @@
+fastapi
+uvicorn
+hazelcast-python-client
+pydantic
+httpx
